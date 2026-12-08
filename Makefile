@@ -16,8 +16,10 @@ test:
 test-tpm:
 	cd edge/runtime/identity/tpmsim && go test -count=1 ./...
 
+GOLANGCI_LINT ?= go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
+
 lint:
-	golangci-lint run --timeout=5m ./...
+	$(GOLANGCI_LINT) run --timeout=5m ./...
 
 tidy:
 	go mod tidy
