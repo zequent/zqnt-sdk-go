@@ -5,6 +5,10 @@
 // host name; the HTTP client that fetches the platform's key set trusts the CA next to the system
 // roots. Off (the default) nothing changes: plaintext gRPC, plain HTTP. No client certificate --
 // the edge credential or client token keeps authenticating the caller.
+//
+// The other direction, the platform's commands to an adapter (zqnt-core #820), is encrypted once
+// the adapter also has a certificate of its own (ZQNT_INTERNAL_TLS_CERT, ZQNT_INTERNAL_TLS_KEY):
+// see [Config.ServerTLSConfig].
 package internaltls
 
 import (
@@ -14,6 +18,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,6 +33,16 @@ const (
 	CAFileVar = "ZQNT_INTERNAL_TLS_CA"
 	// DefaultCAFile is where the installation mounts the CA.
 	DefaultCAFile = "/etc/zqnt/internal-tls/ca.crt"
+	// CertFileVar names the adapter's own certificate in PEM; set, the adapter serves over TLS.
+	CertFileVar = "ZQNT_INTERNAL_TLS_CERT"
+	// KeyFileVar names its private key in PEM, default tls.key next to the certificate.
+	KeyFileVar = "ZQNT_INTERNAL_TLS_KEY"
+	// PortVar is the port the adapter serves TLS on.
+	PortVar = "ZQNT_INTERNAL_TLS_PORT"
+	// RequireVar closes the adapter's plaintext listener.
+	RequireVar = "ZQNT_INTERNAL_TLS_REQUIRE"
+	// DefaultPort is the TLS port when PortVar is unset.
+	DefaultPort = 8443
 )
 
 // Config says whether connections into the platform use the installation's internal TLS, and
@@ -35,26 +50,51 @@ const (
 type Config struct {
 	Enabled bool
 	CAFile  string
+	// CertFile and KeyFile are the adapter's own certificate and key; empty, it serves plaintext only.
+	CertFile string
+	KeyFile  string
+	// Port is the TLS port, DefaultPort when zero.
+	Port int
+	// Require serves TLS only, no plaintext listener.
+	Require bool
 }
 
-// FromEnv reads ZQNT_INTERNAL_TLS and ZQNT_INTERNAL_TLS_CA.
+// FromEnv reads the ZQNT_INTERNAL_TLS* variables.
 func FromEnv() Config {
 	return FromLookup(os.LookupEnv)
 }
 
 // FromLookup is FromEnv against another source of variables.
 func FromLookup(lookup func(string) (string, bool)) Config {
-	enabled, _ := lookup(EnabledVar)
-	caFile, _ := lookup(CAFileVar)
-	cfg := Config{CAFile: strings.TrimSpace(caFile)}
+	value := func(name string) string {
+		v, _ := lookup(name)
+		return strings.TrimSpace(v)
+	}
+	cfg := Config{
+		Enabled:  isTrue(value(EnabledVar)),
+		CAFile:   value(CAFileVar),
+		CertFile: value(CertFileVar),
+		KeyFile:  value(KeyFileVar),
+		Require:  isTrue(value(RequireVar)),
+	}
 	if cfg.CAFile == "" {
 		cfg.CAFile = DefaultCAFile
 	}
-	switch strings.ToLower(strings.TrimSpace(enabled)) {
-	case "1", "true", "yes", "on":
-		cfg.Enabled = true
+	if port := value(PortVar); port != "" {
+		cfg.Port = -1
+		if n, err := strconv.Atoi(port); err == nil {
+			cfg.Port = n
+		}
 	}
 	return cfg
+}
+
+func isTrue(v string) bool {
+	switch strings.ToLower(v) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
 
 // CertPool is the installation CA alone, for the gRPC connections into the core services. Nil

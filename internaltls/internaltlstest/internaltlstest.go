@@ -67,3 +67,88 @@ func NewTestCertificate(t testing.TB, dir string) TestCertificate {
 		},
 	}
 }
+
+// TestPKI is a throwaway installation CA with an adapter's server certificate for localhost and
+// 127.0.0.1 written to files (CAFile, CertFile, KeyFile) and a core service's client
+// certificate (Client, trusting the CA). Tests only.
+type TestPKI struct {
+	CAFile, CertFile, KeyFile string
+	Client                    *tls.Config
+}
+
+// NewTestPKI writes ca.crt, tls.crt and tls.key into dir.
+func NewTestPKI(t testing.TB, dir string) TestPKI {
+	t.Helper()
+	caKey, caCert, caDER := issue(t, &x509.Certificate{
+		Subject:               pkix.Name{CommonName: "zqnt-internal-ca"},
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}, nil, nil)
+	serverKey, _, serverDER := issue(t, &x509.Certificate{
+		Subject:     pkix.Name{CommonName: "localhost"},
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:    []string{"localhost"},
+		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+	}, caCert, caKey)
+	clientKey, clientCert, clientDER := issue(t, &x509.Certificate{
+		Subject:     pkix.Name{CommonName: "remote-control-service"},
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}, caCert, caKey)
+	pki := TestPKI{
+		CAFile:   filepath.Join(dir, "ca.crt"),
+		CertFile: filepath.Join(dir, "tls.crt"),
+		KeyFile:  filepath.Join(dir, "tls.key"),
+	}
+	writePEM(t, pki.CAFile, "CERTIFICATE", caDER)
+	writePEM(t, pki.CertFile, "CERTIFICATE", serverDER)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(serverKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writePEM(t, pki.KeyFile, "PRIVATE KEY", keyDER)
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+	pki.Client = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		RootCAs:      roots,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{clientDER}, PrivateKey: clientKey, Leaf: clientCert}},
+	}
+	return pki
+}
+
+func issue(t testing.TB, template, parent *x509.Certificate, parentKey *ecdsa.PrivateKey) (*ecdsa.PrivateKey, *x509.Certificate, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
+	if err != nil {
+		t.Fatal(err)
+	}
+	template.SerialNumber = serial
+	template.NotBefore = time.Now().Add(-time.Minute)
+	template.NotAfter = time.Now().Add(time.Hour)
+	if parent == nil {
+		parent, parentKey = template, key
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, parent, &key.PublicKey, parentKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key, cert, der
+}
+
+func writePEM(t testing.TB, file, kind string, der []byte) {
+	t.Helper()
+	if err := os.WriteFile(file, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
