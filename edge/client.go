@@ -2,6 +2,7 @@ package edgesdk
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"sync"
@@ -48,6 +49,7 @@ type EdgeClient struct {
 	cfg           *config
 	adapterServer *adaptergrpc.Server
 	grpcServer    *grpc.Server
+	serverTLS     *tls.Config // nil: the platform's commands arrive over plaintext only
 	guard         *auth.Guard
 	liveData      *livedata.ServiceImpl
 	connectorSvc  *connector.ServiceImpl
@@ -75,7 +77,9 @@ type EdgeClient struct {
 // then verifies the service's certificate against that CA and its host name); every call carries
 // the adapter's edge credential (ZQNT_EDGE_TOKEN / [WithEdgeToken]), and the adapter's own server
 // only accepts commands signed by the platform (ZQNT_PLATFORM_KEYS_URL / [WithPlatformKeysURL],
-// ZQNT_PLATFORM_PUBLIC_KEY / [WithPlatformPublicKey]). See package auth and package internaltls.
+// ZQNT_PLATFORM_PUBLIC_KEY / [WithPlatformPublicKey]). With a certificate of its own as well
+// (ZQNT_INTERNAL_TLS_CERT), the adapter serves those commands over mutual TLS: see [EdgeClient.StartServing].
+// See package auth and package internaltls.
 func NewEdgeClient(endpoint, sn string, edgeAdapter adapter.EdgeAdapter, opts ...Option) (*EdgeClient, error) {
 	cfg := defaultConfig(endpoint, sn)
 	for _, o := range opts {
@@ -95,6 +99,10 @@ func NewEdgeClient(endpoint, sn string, edgeAdapter adapter.EdgeAdapter, opts ..
 		return nil, fmt.Errorf("edge-go-sdk: %w", err)
 	}
 	log.Info("platform connections", "transport", cfg.auth.InternalTLS.String())
+	serverTLS, err := cfg.auth.InternalTLS.ServerTLSConfig()
+	if err != nil {
+		return nil, fmt.Errorf("edge-go-sdk: %w", err)
+	}
 	dialOpts := []grpc.DialOption{grpc.WithTransportCredentials(transport)}
 	if cfg.auth.EdgeToken != "" {
 		dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(auth.BearerCredentials{Token: cfg.auth.EdgeToken}))
@@ -185,6 +193,7 @@ func NewEdgeClient(endpoint, sn string, edgeAdapter adapter.EdgeAdapter, opts ..
 		cfg:           cfg,
 		adapterServer: adapterSrv,
 		grpcServer:    grpcSrv,
+		serverTLS:     serverTLS,
 		guard:         guard,
 		liveData:      ldSvc,
 		connectorSvc:  connSvc,
@@ -307,13 +316,33 @@ func (c *EdgeClient) MissionAutonomy() *missionautonomy.ServiceImpl { return c.m
 // StartServing begins accepting gRPC connections on lis.
 // It blocks until the server is stopped or ctx is cancelled.
 // Call [Shutdown] to gracefully stop.
+//
+// With a certificate of its own (internaltls.Config.Serves) the adapter also serves on the TLS
+// port, accepting only callers with a client certificate of the installation CA, and register
+// internaltls.Config.AdvertisedEndpoint so the platform dials that port; with
+// ZQNT_INTERNAL_TLS_REQUIRE lis is closed and only TLS is served.
 func (c *EdgeClient) StartServing(ctx context.Context, lis net.Listener) error {
-	c.cfg.logger.Info("EdgeClient gRPC server starting", "addr", lis.Addr())
 	go c.reportCapabilities(ctx)
 	c.RefreshCapabilities()
 
-	errCh := make(chan error, 1)
-	go func() { errCh <- c.grpcServer.Serve(lis) }()
+	listeners := []net.Listener{lis}
+	if c.serverTLS != nil {
+		tlsLis, err := net.Listen("tcp", c.cfg.auth.InternalTLS.ServerAddr())
+		if err != nil {
+			return fmt.Errorf("edge-go-sdk: TLS listener: %w", err)
+		}
+		listeners = append(listeners, tls.NewListener(tlsLis, c.serverTLS))
+		if c.cfg.auth.InternalTLS.Require {
+			_ = lis.Close()
+			listeners = listeners[1:]
+		}
+	}
+
+	errCh := make(chan error, len(listeners))
+	for _, l := range listeners {
+		c.cfg.logger.Info("EdgeClient gRPC server starting", "addr", l.Addr(), "tls", l != lis)
+		go func() { errCh <- c.grpcServer.Serve(l) }()
+	}
 
 	select {
 	case <-ctx.Done():
